@@ -1,0 +1,6 @@
+# 凭证与运行数据，绝不入库
+*.snap
+accounts.json
+state.json
+__pycache__/
+*.pyc

@@ -1,0 +1,430 @@
+"""Today AI 登录态快照工具（DPAPI 加密，明文不落盘）
+
+用法:
+    python snapshot.py save    <名字>      # 存快照（要求客户端已退出）
+    python snapshot.py restore <名字>      # 换回某个账号（要求客户端已退出）
+    python snapshot.py list               # 列出已有快照
+    python snapshot.py inspect <名字>      # 只看快照里有哪些文件，不解密内容
+
+安全约定:
+    - 只做文件级复制，不解密、不解析凭证内容
+    - 快照整体用 Windows DPAPI(CurrentUser) 加密，换机器/换用户解不开
+    - 全程内存打包，不产生明文临时文件
+    - 输出只含文件名/大小，不含任何凭证值
+"""
+import ctypes
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import zipfile
+from ctypes import wintypes
+
+if sys.platform == "win32":
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
+
+USER_DATA = os.path.join(os.environ.get("APPDATA", ""), "Today")
+STORE = os.environ.get("TODAY_SNAPSHOT_DIR") or r"C:\TodayProfiles\snapshots"
+
+# ---------------------------------------------------------------- DPAPI
+
+class DATA_BLOB(ctypes.Structure):
+    _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+
+_crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+_kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+_crypt32.CryptProtectData.argtypes = [
+    ctypes.POINTER(DATA_BLOB), wintypes.LPCWSTR, ctypes.POINTER(DATA_BLOB),
+    ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(DATA_BLOB)]
+_crypt32.CryptProtectData.restype = wintypes.BOOL
+
+_crypt32.CryptUnprotectData.argtypes = [
+    ctypes.POINTER(DATA_BLOB), ctypes.POINTER(wintypes.LPWSTR), ctypes.POINTER(DATA_BLOB),
+    ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(DATA_BLOB)]
+_crypt32.CryptUnprotectData.restype = wintypes.BOOL
+
+CRYPTPROTECT_UI_FORBIDDEN = 0x1
+
+
+def _blob(data):
+    buf = ctypes.create_string_buffer(data, len(data))
+    return DATA_BLOB(len(data), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
+
+
+def dpapi_protect(data: bytes, descr: str = "today-account-snapshot") -> bytes:
+    din = _blob(data)
+    dout = DATA_BLOB()
+    ok = _crypt32.CryptProtectData(
+        ctypes.byref(din), descr, None, None, None,
+        CRYPTPROTECT_UI_FORBIDDEN, ctypes.byref(dout))
+    if not ok:
+        raise OSError(f"CryptProtectData 失败: {ctypes.get_last_error()}")
+    try:
+        return ctypes.string_at(dout.pbData, dout.cbData)
+    finally:
+        _kernel32.LocalFree(dout.pbData)
+
+
+def dpapi_unprotect(data: bytes) -> bytes:
+    din = _blob(data)
+    dout = DATA_BLOB()
+    ok = _crypt32.CryptUnprotectData(
+        ctypes.byref(din), None, None, None, None,
+        CRYPTPROTECT_UI_FORBIDDEN, ctypes.byref(dout))
+    if not ok:
+        raise OSError(f"CryptUnprotectData 失败: {ctypes.get_last_error()}")
+    try:
+        return ctypes.string_at(dout.pbData, dout.cbData)
+    finally:
+        _kernel32.LocalFree(dout.pbData)
+
+# ---------------------------------------------------------------- 文件清单
+
+SINGLE_FILES = [
+    "account-credentials.head",
+    "account-credentials.slot-a",
+    "account-credentials.slot-b",
+    "account-credentials.signed-out",
+    "Preferences",
+    "Network/Cookies",
+]
+
+DIRS = [
+    "Local Storage/leveldb",
+    "Session Storage",
+]
+
+SKIP_IN_DIR = {"LOCK", "LOG", "LOG.old", "CURRENT"}
+
+
+def collect(user_data=USER_DATA):
+    """返回 [(绝对路径, 存档内相对路径)]"""
+    items = []
+    for rel in SINGLE_FILES:
+        p = os.path.join(user_data, rel.replace("/", os.sep))
+        if os.path.isfile(p):
+            items.append((p, rel))
+    for d in DIRS:
+        base = os.path.join(user_data, d.replace("/", os.sep))
+        if not os.path.isdir(base):
+            continue
+        for name in sorted(os.listdir(base)):
+            if name in SKIP_IN_DIR:
+                continue
+            p = os.path.join(base, name)
+            if os.path.isfile(p):
+                items.append((p, f"{d}/{name}"))
+    return items
+
+
+def client_running():
+    try:
+        out = subprocess.run(
+            ["tasklist", "/FI", "IMAGENAME eq Today.runtime.exe", "/NH"],
+            capture_output=True, text=True, encoding="mbcs", errors="replace")
+        return "Today.runtime.exe" in (out.stdout or "")
+    except Exception:
+        return False
+
+
+LAUNCHER = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "Today", "Today.exe")
+STATE = os.path.join(STORE, "state.json")
+
+
+def kill_client(timeout=12):
+    """关闭客户端。先礼貌关窗，超时再强杀。绝不调用 signOut，凭证保持有效。"""
+    if not client_running():
+        return True
+    subprocess.run(["taskkill", "/IM", "Today.exe"], capture_output=True)
+    subprocess.run(["taskkill", "/IM", "Today.runtime.exe"], capture_output=True)
+    waited = 0
+    while client_running() and waited < timeout:
+        time.sleep(0.5)
+        waited += 0.5
+    if client_running():
+        subprocess.run(["taskkill", "/IM", "Today.exe", "/F"], capture_output=True)
+        subprocess.run(["taskkill", "/IM", "Today.runtime.exe", "/F"], capture_output=True)
+        time.sleep(1.5)
+    return not client_running()
+
+
+def launch_client():
+    try:
+        os.startfile(LAUNCHER)
+        return True
+    except Exception as e:
+        print(f"  （启动客户端失败: {e}）")
+        return False
+
+
+def load_state():
+    if os.path.isfile(STATE):
+        try:
+            return json.load(open(STATE, encoding="utf-8"))
+        except Exception:
+            pass
+    return {"active": None}
+
+
+def save_state(st):
+    os.makedirs(STORE, exist_ok=True)
+    json.dump(st, open(STATE, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+
+# ---------------------------------------------------------------- 命令
+
+def cmd_save(name, force=False):
+    if client_running() and not force:
+        print("✗ 客户端正在运行。Cookies 被独占锁定，请先完全退出 Today 再存快照。")
+        return 2
+
+    items = collect()
+    if not items:
+        print(f"✗ 没收集到任何文件，检查路径: {USER_DATA}")
+        return 3
+
+    raw = 0
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for full, rel in items:
+            try:
+                data = open(full, "rb").read()
+            except PermissionError:
+                print(f"✗ 文件被占用: {rel}（客户端可能还在运行）")
+                return 4
+            raw += len(data)
+            zf.writestr(rel, data)
+    plain = buf.getvalue()
+    enc = dpapi_protect(plain)
+    del plain
+
+    os.makedirs(STORE, exist_ok=True)
+    dest = os.path.join(STORE, f"{name}.snap")
+    with open(dest, "wb") as f:
+        f.write(enc)
+
+    meta_path = os.path.join(STORE, "meta.json")
+    meta = {}
+    if os.path.isfile(meta_path):
+        try:
+            meta = json.load(open(meta_path, encoding="utf-8"))
+        except Exception:
+            meta = {}
+    meta[name] = {
+        "name": name,
+        "createdAt": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "files": len(items),
+        "rawBytes": raw,
+        "snapBytes": len(enc),
+    }
+    json.dump(meta, open(meta_path, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+
+    print(f"✓ 已保存快照 {name}")
+    print(f"  文件 {len(items)} 个 / 原始 {raw:,} 字节 / 加密后 {len(enc):,} 字节")
+    print(f"  位置 {dest}")
+    for _, rel in items:
+        print(f"    - {rel}")
+    return 0
+
+
+def cmd_restore(name, auto_backup=True):
+    if client_running():
+        print("✗ 客户端正在运行。换登录态前必须完全退出，否则文件被占用且会写回旧值。")
+        return 2
+
+    snap = os.path.join(STORE, f"{name}.snap")
+    if not os.path.isfile(snap):
+        print(f"✗ 找不到快照: {snap}")
+        return 3
+
+    # 恢复前自动备份当前状态
+    if auto_backup:
+        auto = "_auto-before-restore-" + time.strftime("%Y%m%d-%H%M%S")
+        try:
+            rc = cmd_save(auto)
+            if rc == 0:
+                print(f"（已自动备份当前登录态为 {auto}）")
+        except Exception as e:
+            print(f"（自动备份失败，继续恢复: {e}）")
+
+    enc = open(snap, "rb").read()
+    plain = dpapi_unprotect(enc)
+    written = 0
+    restored_names = set()
+    with zipfile.ZipFile(io.BytesIO(plain)) as zf:
+        for info in zf.infolist():
+            target = os.path.join(USER_DATA, info.filename.replace("/", os.sep))
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with open(target, "wb") as f:
+                f.write(zf.read(info))
+            restored_names.add(info.filename)
+            written += 1
+    del plain
+
+    # 登出墓碑必须清掉：客户端见到它就直接判定"用户已主动登出"，不会自动恢复登录态
+    tombstone = os.path.join(USER_DATA, "account-credentials.signed-out")
+    if "account-credentials.signed-out" not in restored_names and os.path.exists(tombstone):
+        os.remove(tombstone)
+        print("  已清除 signed-out 登出标记")
+
+    print(f"✓ 已切换到 {name}（覆盖 {written} 个文件）")
+    print("  现在启动客户端，应当直接进入该账号，无需验证码。")
+    return 0
+
+
+def cmd_switch(name):
+    """一键切号：关进程 -> 存当前最新 -> 换目标 -> 启动。全流程不调用 signOut。"""
+    snap = os.path.join(STORE, f"{name}.snap")
+    if not os.path.isfile(snap):
+        print(f"✗ 找不到快照: {snap}")
+        print("  先运行 list 看看有哪些可用快照。")
+        return 3
+
+    st = load_state()
+    cur = st.get("active")
+    if cur == name:
+        print(f"当前已经在 {name}，无需切换。")
+        return 0
+
+    print(f"切换到 {name} ...")
+    if client_running():
+        print("  关闭客户端（只关进程，不退出登录）...")
+        if not kill_client():
+            print("✗ 客户端关不掉，请手动退出后重试。")
+            return 4
+        time.sleep(1)
+
+    # 关键：把当前登录态存回它自己的名字，避免 refresh token 轮换导致旧快照作废
+    if cur:
+        print(f"  保存 {cur} 的最新登录态 ...")
+        rc = cmd_save(cur)
+        if rc != 0:
+            print(f"  警告: 保存 {cur} 失败（rc={rc}），继续切换。")
+    else:
+        # 本地可能处于"登录页"状态（凭证已清空），此时没有任何东西可回存，跳过即可
+        if collect():
+            keep = "_unknown-" + time.strftime("%Y%m%d-%H%M%S")
+            print(f"  当前活跃账号未知，另存为 {keep}（不污染正式快照）")
+            cmd_save(keep)
+        else:
+            print("  本地无登录态（登录页状态），跳过回存。")
+
+    # 个别情况下进程刚被杀、句柄尚未释放，重试一次
+    for _try in range(2):
+        if not client_running():
+            break
+        print("  等待客户端完全退出 ...")
+        kill_client()
+        time.sleep(1.5)
+
+    rc = cmd_restore(name, auto_backup=False)
+    if rc != 0:
+        return rc
+
+    st["active"] = name
+    save_state(st)
+    print("  启动客户端 ...")
+    launch_client()
+    print(f"✓ 已切换到 {name}")
+    return 0
+
+
+def cmd_reset():
+    """清空本地登录态，用于采集新账号。不调用 signOut，服务器端凭证不受影响。"""
+    if client_running():
+        print("✗ 请先关闭客户端。")
+        return 2
+    removed = []
+    for rel in SINGLE_FILES:
+        if rel == "Preferences":
+            continue
+        p = os.path.join(USER_DATA, rel.replace("/", os.sep))
+        if os.path.isfile(p):
+            os.remove(p)
+            removed.append(rel)
+    for d in DIRS:
+        base = os.path.join(USER_DATA, d.replace("/", os.sep))
+        if os.path.isdir(base):
+            for n in os.listdir(base):
+                if n in SKIP_IN_DIR:
+                    continue
+                p = os.path.join(base, n)
+                if os.path.isfile(p):
+                    os.remove(p)
+                    removed.append(f"{d}/{n}")
+    for r in removed:
+        print(f"  已清除 {r}")
+    st = load_state()
+    st["active"] = None
+    save_state(st)
+    print(f"✓ 本地登录态已清空（{len(removed)} 个文件）。启动客户端会要求重新登录。")
+    return 0
+
+
+def cmd_list():
+    meta_path = os.path.join(STORE, "meta.json")
+    meta = {}
+    if os.path.isfile(meta_path):
+        try:
+            meta = json.load(open(meta_path, encoding="utf-8"))
+        except Exception:
+            meta = {}
+    snaps = [f[:-5] for f in os.listdir(STORE) if f.endswith(".snap")] if os.path.isdir(STORE) else []
+    if not snaps:
+        print("(还没有任何快照)")
+        return 0
+    for s in sorted(snaps):
+        st = os.stat(os.path.join(STORE, f"{s}.snap"))
+        m = meta.get(s, {})
+        print(f"{s:<34} {st.st_size:>10,} 字节  {m.get('createdAt', time.strftime('%Y-%m-%d %H:%M', time.localtime(st.st_mtime)))}")
+    return 0
+
+
+def cmd_inspect(name):
+    snap = os.path.join(STORE, f"{name}.snap")
+    if not os.path.isfile(snap):
+        print(f"✗ 找不到快照: {snap}")
+        return 3
+    plain = dpapi_unprotect(open(snap, "rb").read())
+    with zipfile.ZipFile(io.BytesIO(plain)) as zf:
+        print(f"快照 {name} 内容（只列名字，不解密任何凭证）:")
+        for info in zf.infolist():
+            print(f"  {info.file_size:>9,}  {info.filename}")
+    return 0
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2:
+        print(__doc__)
+        sys.exit(1)
+    cmd = sys.argv[1]
+    if cmd == "list":
+        sys.exit(cmd_list())
+    if cmd == "state":
+        _st = load_state()
+        _cur = _st.get("active") or "(未知)"
+        print(f"当前账号: {_cur}")
+        print(f"客户端运行: {'是' if client_running() else '否'}")
+        sys.exit(0)
+    if cmd == "reset":
+        sys.exit(cmd_reset())
+    if cmd in ("save", "restore", "switch", "inspect"):
+        if len(sys.argv) < 3:
+            print(f"用法: python snapshot.py {cmd} <名字>")
+            sys.exit(1)
+        if cmd == "save":
+            sys.exit(cmd_save(sys.argv[2], force="-f" in sys.argv))
+        if cmd == "restore":
+            sys.exit(cmd_restore(sys.argv[2]))
+        if cmd == "switch":
+            sys.exit(cmd_switch(sys.argv[2]))
+        sys.exit(cmd_inspect(sys.argv[2]))
+    print(__doc__)
+    sys.exit(1)
