@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    # 单平台起步：项目依赖 DPAPI，非 Windows 跑不了；矩阵等 v0.2 再说
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+          python -m pip install ruff
+
+      - name: 静态检查（只报语法错误与未定义名，不卡风格）
+        run: ruff check --select E9,F63,F7,F82 --output-format=concise .
+
+      - name: 语法编译
+        run: python -m compileall -q tools tests
+
+      - name: 单元测试
+        run: python -m unittest discover -s tests -v

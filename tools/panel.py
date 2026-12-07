@@ -122,6 +122,8 @@ class Panel(tk.Tk):
         self.buttons = []
         self.busy = False
         self.fetching = False
+        self.fetch_started = 0.0
+        self.force_quota = False
         self.rows = {}
 
         # 顶部标题栏
@@ -130,7 +132,7 @@ class Panel(tk.Tk):
         tk.Label(head, text="Today 多账号", bg=BG, fg=TEXT,
                  font=(FONT, 16, "bold")).pack(side="left")
         self.refresh_btn = tk.Button(
-            head, text="刷新", command=self.refresh, relief="flat", bd=0,
+            head, text="刷新", command=self.manual_refresh, relief="flat", bd=0,
             bg=CARD, fg=TEXT, activebackground=CARD_LINE, activeforeground=TEXT,
             font=(FONT, 9), cursor="hand2", padx=12, pady=3)
         self.refresh_btn.pack(side="right")
@@ -138,9 +140,9 @@ class Panel(tk.Tk):
         self.sub = tk.Label(self, bg=BG, fg=MUTED, font=(FONT, 9), anchor="w")
         self.sub.pack(fill="x", padx=23, pady=(6, 14))
 
-        # 卡片区
+        # 卡片区（不 expand：高度贴着内容走，底部不留一大片空白）
         self.body = tk.Frame(self, bg=BG)
-        self.body.pack(fill="both", expand=True, padx=18)
+        self.body.pack(fill="x", padx=18)
 
         # 底部状态栏
         bar = tk.Frame(self, bg=BG)
@@ -317,27 +319,67 @@ class Panel(tk.Tk):
         self.maybe_fetch_quota()
 
     # ---------- 额度自动读取 ----------
+    def manual_refresh(self):
+        """点「刷新」= 强制重读，不受 60 秒冷却限制（失败后要能立刻再试）。"""
+        self.force_quota = True
+        self.say("正在刷新 ...", ACCENT)
+        self.refresh()
+
     def maybe_fetch_quota(self):
         """当前登录账号的额度自动读一次（60 秒内不重复）。只读，不改任何服务端数据。"""
         active = snap.load_state().get("active")
-        if not active or self.fetching:
+        if not active:
             return
+
+        # 看门狗：线程若因不可预期原因挂住，超 45 秒就当它已经结束，避免刷新能力被永久锁死
+        if self.fetching and time.time() - self.fetch_started > 45:
+            self.fetching = False
+
+        if self.fetching:
+            return
+
+        force = self.force_quota
+        self.force_quota = False
         info = load_data().get(active, {})
-        if time.time() - info.get("quotaFetchedAt", 0) < 60:
+        if not force and time.time() - info.get("quotaFetchedAt", 0) < 60:
             return
         self.fetching = True
+        self.fetch_started = time.time()
 
         def work():
-            r = quota_reader.read_quota(None)
-            self.after(0, lambda: self.done_quota(active, r))
+            r = None
+            try:
+                r = quota_reader.read_quota(None)
+            except Exception as e:  # noqa: BLE001
+                r = {"ok": False, "kind": "crash",
+                     "error": f"读取异常（{type(e).__name__}: {e}）"}
+            finally:
+                if not isinstance(r, dict):
+                    r = {"ok": False, "kind": "crash", "error": "读取异常（无返回）"}
+                try:
+                    self.after(0, lambda: self.done_quota(active, r))
+                except Exception:  # 窗口已销毁等：至少把锁放开
+                    self.fetching = False
 
         threading.Thread(target=work, daemon=True).start()
 
     def done_quota(self, key, r):
+        # 无论成功失败都复位，否则面板再也刷不了额度
         self.fetching = False
+        self.force_quota = False
+
         if not r.get("ok"):
-            self.say("额度读取失败：" + str(r.get("error")), WARN)
+            # 失败不动旧数据，只把「最后成功时间」报出来
+            info = load_data().get(key, {})
+            last = info.get("quotaFetchedAt")
+            ago = ""
+            if last:
+                mins = int((time.time() - last) // 60)
+                ago = "｜上次成功 " + ("刚刚" if mins < 1 else f"{mins} 分钟前")
+            self.say("额度读取失败：" + str(r.get("error") or "未知原因") + ago
+                     + "（已保留上次数据，点刷新可重试）", WARN)
             return
+
         data = load_data()
         info = data.get(key, {})
         info["quota"] = r.get("remainingPercent")
@@ -360,8 +402,12 @@ class Panel(tk.Tk):
         data[key] = info
         save_data(data)
         self.refresh()
-        self.say(f"额度已更新：剩余 {r.get('remainingPercent')}%（"
-                 + (r.get("subtitle") or "") + "）", OK)
+        note = r.get("subtitle") or ""
+        for en, cn in (("Limit reached", "额度已用尽"), ("Resets", "重置")):
+            note = note.replace(en, cn)
+        note = note.replace(", ", "，").strip(" .")
+        self.say(f"额度已更新：剩余 {r.get('remainingPercent')}%"
+                 + (f"（{note}）" if note else ""), OK)
 
     # ---------- actions ----------
     def say(self, msg, color=MUTED):
@@ -380,7 +426,24 @@ class Panel(tk.Tk):
             return
         active = snap.load_state().get("active")
         if key == active:
-            self.say("已经在这个号上了。")
+            if snap.client_running():
+                self.say("已经在这个号上了，客户端正在运行。")
+                return
+            # 客户端没开时不能直接 return：用户点了没反应，看起来就像闪退
+            key_label = dict(ACCOUNTS)[key]
+            self.set_busy(True)
+            self.say(f"已在这个号上，但客户端没开，正在启动{key_label} ...", ACCENT)
+
+            def boot():
+                err = None
+                try:
+                    if snap.cmd_switch(key) != 0:
+                        err = "客户端启动失败"
+                except Exception as e:  # noqa: BLE001
+                    err = f"启动异常：{e}"
+                self.after(0, lambda: self.done_switch(key, key_label, err))
+
+            threading.Thread(target=boot, daemon=True).start()
             return
         label = dict(ACCOUNTS)[key]
         self.set_busy(True)
@@ -465,6 +528,39 @@ def _log_exception(exc_type, exc, tb):
 
 sys.excepthook = _log_exception
 
+_MUTEX = None
+
+
+def _already_running():
+    """单实例：重复双击只把已有窗口唤到前台，不再叠一堆窗口。"""
+    global _MUTEX
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateMutexW.restype = wintypes.HANDLE
+        k32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        _MUTEX = k32.CreateMutexW(None, False, "Local\\TodayProfiles-Panel")
+        return ctypes.get_last_error() == 183  # ERROR_ALREADY_EXISTS
+    except Exception:
+        return False
+
+
+def _focus_existing():
+    try:
+        import ctypes
+        u32 = ctypes.WinDLL("user32", use_last_error=True)
+        hwnd = u32.FindWindowW(None, "Today 多账号")
+        if hwnd:
+            u32.ShowWindow(hwnd, 9)  # SW_RESTORE
+            u32.SetForegroundWindow(hwnd)
+            return True
+    except Exception:
+        pass
+    return False
+
+
 if __name__ == "__main__":
     # 无窗口模式：pythonw panel.py --switch acc-01
     # 给外部启动器（Flow Launcher 等）调用，不弹控制台、不显示面板
@@ -487,4 +583,7 @@ if __name__ == "__main__":
         sys.exit(0 if rc == 0 else rc)
 
     _enable_dpi_awareness()
+    if _already_running():
+        _focus_existing()
+        sys.exit(0)
     Panel().mainloop()

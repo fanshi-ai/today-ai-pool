@@ -89,13 +89,39 @@ def credentials_from_snapshot(key, name):
 
 
 # ---------- 接口 ----------
+# 失败一律返回 {"ok": False, "kind": ..., "error": 中文说明}
+# kind 给面板用来决定提示措辞：timeout / network / auth / rate / server / parse / cred / key / crash
+def _fail(kind, msg):
+    return {"ok": False, "kind": kind, "error": msg}
+
+
 def fetch(token):
-    r = requests.get(API, headers={**HEADERS, "Authorization": "Bearer " + token}, timeout=20)
+    try:
+        r = requests.get(API, headers={**HEADERS, "Authorization": "Bearer " + token}, timeout=20)
+    except requests.Timeout:
+        return _fail("timeout", "网络超时（20 秒无响应），检查代理或网络")
+    except requests.RequestException as e:
+        return _fail("network", f"网络不通（{type(e).__name__}），检查代理或网络")
+    except Exception as e:  # noqa: BLE001
+        # 代理库、证书库等抛出的非 requests 异常也要兜住，否则面板线程会被打死
+        return _fail("crash", f"请求异常（{type(e).__name__}: {e}）")
+
     if r.status_code == 401:
-        return {"ok": False, "error": "token 过期（已被客户端刷新）"}
+        return _fail("auth", "登录凭证已过期（401），重新登录这个号并重存快照")
+    if r.status_code == 403:
+        return _fail("auth", "无权限（403），该账号可能已被限制")
+    if r.status_code == 429:
+        return _fail("rate", "请求过于频繁（429），过一会儿再试")
+    if 500 <= r.status_code < 600:
+        return _fail("server", f"服务端异常（HTTP {r.status_code}），稍后重试")
     if r.status_code != 200:
-        return {"ok": False, "error": f"HTTP {r.status_code}"}
-    st = (r.json().get("data") or {}).get("status") or {}
+        return _fail("server", f"接口返回异常（HTTP {r.status_code}）")
+
+    try:
+        st = (r.json().get("data") or {}).get("status") or {}
+    except Exception:  # noqa: BLE001
+        return _fail("parse", "返回内容不是合法 JSON，可能被代理/网关拦截")
+
     usage = st.get("usage") or {}
     items = (usage.get("breakdown") or {}).get("items") or []
     return {
@@ -118,23 +144,39 @@ def fetch(token):
 
 
 def read_quota(snapshot_name=None, use_live=True):
-    """snapshot_name=None 表示读当前登录账号；否则读指定快照。"""
+    """snapshot_name=None 表示读当前登录账号；否则读指定快照。
+
+    不向外抛异常：任何环节出错都返回 {"ok": False, "kind", "error"}，
+    免得面板线程里一个 throw 就把刷新能力锁死。
+    """
     try:
         key = chromium_key()
     except Exception as e:  # noqa: BLE001
-        return {"ok": False, "error": f"取密钥失败: {e}"}
+        return _fail("key", f"读取本机密钥失败（{type(e).__name__}），换机器/换用户后需要重新登录取快照")
 
-    cred = None
-    if snapshot_name is None and use_live:
-        cred = credentials_from_live(key)
-    if cred is None:
-        cred = credentials_from_snapshot(key, snapshot_name or "")
+    try:
+        cred = None
+        if snapshot_name is None and use_live:
+            cred = credentials_from_live(key)
+        if cred is None:
+            cred = credentials_from_snapshot(key, snapshot_name or "")
+    except Exception as e:  # noqa: BLE001
+        return _fail("cred", f"解密本地凭证失败（{type(e).__name__}）")
+
     if not cred or "record" not in cred:
-        return {"ok": False, "error": "没有可用的本地凭证"}
+        return _fail("cred", "没有可用的本地凭证（客户端未登录，或该号还没存快照）")
 
     rec = cred["record"]
+    token = rec.get("accessToken")
+    if not token:
+        return _fail("cred", "凭证里没有 accessToken，重新登录该号并重存快照")
+
     exp = rec.get("accessTokenExpiresAt", 0) / 1000
-    out = fetch(rec["accessToken"])
+    try:
+        out = fetch(token)
+    except Exception as e:  # noqa: BLE001
+        return _fail("crash", f"读取额度异常（{type(e).__name__}: {e}）")
+
     out["email"] = rec.get("user", {}).get("email", "")
     out["expiresAt"] = time.strftime("%Y-%m-%d %H:%M", time.localtime(exp)) if exp else ""
     return out

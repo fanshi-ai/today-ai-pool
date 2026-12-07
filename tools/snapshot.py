@@ -105,8 +105,13 @@ DIRS = [
 SKIP_IN_DIR = {"LOCK", "LOG", "LOG.old", "CURRENT"}
 
 
-def collect(user_data=USER_DATA):
-    """返回 [(绝对路径, 存档内相对路径)]"""
+def collect(user_data=None):
+    """返回 [(绝对路径, 存档内相对路径)]
+
+    user_data 默认在调用时取模块级 USER_DATA，不要写成默认参数——
+    否则导入那一刻就把路径钉死，测试和换目录都不生效。
+    """
+    user_data = user_data or USER_DATA
     items = []
     for rel in SINGLE_FILES:
         p = os.path.join(user_data, rel.replace("/", os.sep))
@@ -254,19 +259,56 @@ def cmd_restore(name, auto_backup=True):
         except Exception as e:
             print(f"（自动备份失败，继续恢复: {e}）")
 
-    enc = open(snap, "rb").read()
-    plain = dpapi_unprotect(enc)
+    # 第一步：解密 + 解压，全部先读进内存。
+    # 快照损坏会在这一步暴露，此时还没碰过本地任何文件，所以"没写一半"。
+    try:
+        enc = open(snap, "rb").read()
+        plain = dpapi_unprotect(enc)
+    except Exception as e:  # noqa: BLE001
+        print(f"✗ 快照解密失败：{name}.snap（{type(e).__name__}: {e}）")
+        print("  本地登录态未做任何写入，原快照文件也未被修改。")
+        print("  处理：改用别的号恢复，或重新登录这个号后再存一份新快照。")
+        log_switch(f"restore {name} -> 失败：解密失败（{type(e).__name__}）")
+        return 5
+
+    try:
+        with zipfile.ZipFile(io.BytesIO(plain)) as zf:
+            staged = [(info.filename, zf.read(info)) for info in zf.infolist()]
+        if not staged:
+            raise ValueError("快照里没有任何文件")
+    except Exception as e:  # noqa: BLE001
+        print(f"✗ 快照解压失败：{name}.snap（{type(e).__name__}: {e}）")
+        print("  本地登录态未做任何写入，原快照文件也未被修改。")
+        print("  处理：该快照已损坏，重新登录这个号后 save 一份新的。")
+        log_switch(f"restore {name} -> 失败：解压失败（{type(e).__name__}）")
+        return 5
+    finally:
+        plain = None
+
+    # 第二步：逐个写盘。写盘阶段出错会留下"新旧混合"状态，必须明确告警 + 给回退路径。
     written = 0
     restored_names = set()
-    with zipfile.ZipFile(io.BytesIO(plain)) as zf:
-        for info in zf.infolist():
-            target = os.path.join(USER_DATA, info.filename.replace("/", os.sep))
+    try:
+        for fname, data in staged:
+            target = os.path.join(USER_DATA, fname.replace("/", os.sep))
             os.makedirs(os.path.dirname(target), exist_ok=True)
             with open(target, "wb") as f:
-                f.write(zf.read(info))
-            restored_names.add(info.filename)
+                f.write(data)
+            restored_names.add(fname)
             written += 1
-    del plain
+    except Exception as e:  # noqa: BLE001
+        print(f"✗ 恢复中断：{type(e).__name__}: {e}")
+        print(f"  已写入 {written} / {len(staged)} 个文件，本地登录态现在是新旧混合的。")
+        print("  ⚠ 当前账号状态未知：先别开客户端去登录，按下面回退。")
+        print("  回退指引：")
+        print(f"    1) 原快照仍在 {snap}（只读，未被改动）")
+        print(f"    2) 排除占用/权限问题后，重跑一次：python snapshot.py restore {name}")
+        print("    3) 若仍失败：删掉这个 .snap，重新登录该号再 save 一份")
+        log_switch(f"restore {name} -> 失败：写盘中断（{written}/{len(staged)}，"
+                   f"{type(e).__name__}），本地状态未知")
+        return 6
+    finally:
+        staged = None
 
     # 登出墓碑必须清掉：客户端见到它就直接判定"用户已主动登出"，不会自动恢复登录态
     tombstone = os.path.join(USER_DATA, "account-credentials.signed-out")
@@ -286,6 +328,61 @@ def log_switch(msg):
         os.makedirs(d, exist_ok=True)
         with open(os.path.join(d, "switch.log"), "a", encoding="utf-8") as f:
             f.write(time.strftime("%Y-%m-%d %H:%M:%S") + "  " + msg + "\n")
+    except Exception:
+        pass
+
+
+# 用量明细英文名 → 中文（和面板显示保持一致）
+_TITLE_CN = {
+    "Complex tasks": "任务", "高复杂度任务": "任务",
+    "Scheduled Tasks": "定时", "Scheduled tasks": "定时",
+    "Daily Brief": "简报", "Memory Updates": "记忆",
+    "Cloud Computer": "云电脑",
+}
+
+
+def record_quota(name):
+    """切走前把当前号的额度记到 accounts.json 一份。
+
+    为什么放在这里：用桌面快捷方式切号时不经过面板，如果只在面板里读，
+    非当前号就永远是"额度未知"。这里只调官方只读接口，不改服务端任何数据。
+    """
+    if not name:
+        return
+    try:
+        import quota as quota_reader  # 延迟导入：quota 反过来依赖本模块
+        r = quota_reader.read_quota(None, use_live=True)
+    except Exception:
+        return
+    if not r.get("ok"):
+        return
+
+    detail = []
+    for it in r.get("items") or []:
+        title = it.get("title") or ""
+        detail.append([_TITLE_CN.get(title, title), it.get("usedPercent")])
+
+    path = os.path.join(STORE, "accounts.json")
+    try:
+        data = json.load(open(path, encoding="utf-8")) if os.path.isfile(path) else {}
+    except Exception:
+        data = {}
+    reset_raw = r.get("resetAt") or ""
+    # 和面板保持一致：2026-12-14T06:42:11.234Z -> 2026-12-14 06:42 UTC
+    reset_txt = reset_raw.replace("T", " ")[:16] + " UTC" if reset_raw else ""
+    data[name] = {
+        "quota": r.get("remainingPercent"),
+        "plan": r.get("plan"),
+        "resetAt": reset_txt,
+        "locked": data.get(name, {}).get("locked", []),
+        "detail": detail,
+        "quotaFetchedAt": time.time(),
+    }
+    try:
+        os.makedirs(STORE, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        print(f"  额度已记录：剩余 {r.get('remainingPercent')}%")
     except Exception:
         pass
 
@@ -314,6 +411,8 @@ def cmd_switch(name):
 
     log_switch(f"switch {name} (from {cur}) 开始")
     print(f"切换到 {name} ...")
+    # 先记额度（此时凭证还有效），再关客户端
+    record_quota(cur)
     if client_running():
         print("  关闭客户端（只关进程，不退出登录）...")
         if not kill_client():
@@ -323,11 +422,28 @@ def cmd_switch(name):
         time.sleep(1)
 
     # 关键：把当前登录态存回它自己的名字，避免 refresh token 轮换导致旧快照作废
+    # 这一步失败必须中止：否则新 token 没落盘，下次切回原号就是一张废票。
     if cur:
         print(f"  保存 {cur} 的最新登录态 ...")
-        rc = cmd_save(cur)
+        try:
+            rc = cmd_save(cur)
+        except Exception as e:  # noqa: BLE001
+            # 目录只读、磁盘满这类会直接抛异常，同样按"回存失败"处理
+            print(f"✗ 保存 {cur} 时出错（{type(e).__name__}: {e}），已中止切换。")
+            rc = 6
         if rc != 0:
-            print(f"  警告: 保存 {cur} 失败（rc={rc}），继续切换。")
+            print(f"✗ 保存 {cur} 失败（rc={rc}），已中止切换。")
+            print(f"  当前仍是 {cur}：没有恢复 {name}、没有改 active、原快照未被覆盖。")
+            print("  常见原因：文件被占用 / 快照目录不可写 / 磁盘满。")
+            print("  处理完（关掉占用程序或检查权限）后重新切一次即可。")
+            log_switch(f"switch {name} -> 失败：回存当前号 {cur} 失败（rc={rc}），已中止")
+            if not client_running():
+                print(f"  正在把 {cur} 的客户端重新拉起来 ...")
+                try:
+                    launch_client()
+                except Exception as e:  # noqa: BLE001
+                    print(f"  自动启动失败，请手动打开 Today：{e}")
+            return 5
     else:
         # 本地可能处于"登录页"状态（凭证已清空），此时没有任何东西可回存，跳过即可
         if collect():

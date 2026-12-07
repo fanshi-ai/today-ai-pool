@@ -142,6 +142,17 @@ def make_lnk(lnk_path, target, args="", workdir="", icon=None, desc=""):
     return lnk_path
 
 
+def bat_name_for(name, index):
+    """bat 用纯 ASCII 文件名（switch-01.bat）。
+
+    中文文件名会让快捷方式里存成 8.3 短名（如 10BBA~1.BAT），
+    一旦 bat 重建、短名换号，桌面图标就会指向不存在的文件。
+    """
+    tail = name.split("-")[-1]
+    safe = "".join(ch for ch in tail if ch.isascii() and (ch.isalnum() or ch in "-_"))
+    return f"switch-{safe or index:0>2}.bat"
+
+
 def main():
     os.makedirs(STARTMENU, exist_ok=True)
     os.makedirs(BATDIR, exist_ok=True)
@@ -153,7 +164,7 @@ def main():
     print(f"发现 {len(accounts)} 个账号：{[a[1] for a in accounts]}\n")
 
     for i, (name, label) in enumerate(accounts, 1):
-        bat = write_bat(os.path.join(BATDIR, f"切到{label}.bat"),
+        bat = write_bat(os.path.join(BATDIR, bat_name_for(name, i)),
                         BAT_TPL.format(py=PY, tools=HERE, name=name, label=label))
         icon = ensure_icon(name, i - 1)
         desc = f"Today 切到{label}（{name}）"
@@ -163,7 +174,7 @@ def main():
                  target=bat, workdir=BATDIR, icon=icon, desc=desc)
         print(f"  ✓ {os.path.basename(bat)} → 桌面 + 开始菜单 Today-切到{label}.lnk")
 
-    panel_bat = write_bat(os.path.join(BATDIR, "Today-面板.bat"),
+    panel_bat = write_bat(os.path.join(BATDIR, "panel.bat"),
                           PANEL_BAT.format(pyw=PYW, tools=HERE))
     panel_ico = os.path.join(ICONS, "panel.ico")
     panel_ico = panel_ico if os.path.isfile(panel_ico) else None
@@ -172,6 +183,17 @@ def main():
                  target=panel_bat, workdir=BATDIR, icon=panel_ico,
                  desc="Today 多账号状态面板")
     print(f"  ✓ {os.path.basename(panel_bat)} → 桌面 + 开始菜单 Today-面板.lnk")
+
+    # 清掉旧的中文名 bat（已被 ASCII 版取代），避免两套并存时指错文件
+    for f in os.listdir(BATDIR):
+        if f == "panel.bat" or f.startswith("switch-"):
+            continue
+        if f.endswith(".bat"):
+            try:
+                os.remove(os.path.join(BATDIR, f))
+                print(f"  - 清理旧脚本 {f}")
+            except Exception:
+                pass
 
     print("\n开始菜单：" + STARTMENU)
     print("脚本目录：" + BATDIR)
