@@ -47,7 +47,7 @@ exit /b 0
 
 :fail
 echo.
-echo [X] 切换失败，请把上面的文字截图给 WorkBuddy。
+echo [X] 切换失败，上面的原因是定位线索，可截图发 issue。
 echo     日志：C:\\TodayProfiles\\logs\\switch.log
 pause >nul
 exit /b 1
@@ -184,16 +184,18 @@ def main():
                  desc="Today 多账号状态面板")
     print(f"  ✓ {os.path.basename(panel_bat)} → 桌面 + 开始菜单 Today-面板.lnk")
 
-    # 清掉旧的中文名 bat（已被 ASCII 版取代），避免两套并存时指错文件
+    # 只清本工具自己生成过的旧中文名 bat（已被 ASCII 版取代），
+    # 不碰目录里其他 .bat —— 用户可能在这里放自己的脚本。
+    legacy = {"Today-面板.bat"}
+    legacy |= {f"切到{a[1]}.bat" for a in accounts}
     for f in os.listdir(BATDIR):
-        if f == "panel.bat" or f.startswith("switch-"):
+        if f not in legacy:
             continue
-        if f.endswith(".bat"):
-            try:
-                os.remove(os.path.join(BATDIR, f))
-                print(f"  - 清理旧脚本 {f}")
-            except Exception:
-                pass
+        try:
+            os.remove(os.path.join(BATDIR, f))
+            print(f"  - 清理旧脚本 {f}")
+        except Exception:
+            pass
 
     print("\n开始菜单：" + STARTMENU)
     print("脚本目录：" + BATDIR)

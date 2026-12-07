@@ -127,6 +127,27 @@ class TestReadQuotaErrorKinds(unittest.TestCase):
         self.assertFalse(r["ok"])
         self.assertEqual(r["kind"], "crash")
 
+    # ---- 收尾字段畸形：凭证记录本身坏掉时也不能抛出去（一审返工项 3）----
+    def test_bad_expires_at_does_not_raise(self):
+        cred = {"record": {"accessToken": "tok", "accessTokenExpiresAt": "not-a-number",
+                           "user": {"email": "a@b.c"}}}
+        with mock.patch.object(quota, "chromium_key", return_value=b"k"), \
+             mock.patch.object(quota, "credentials_from_live", return_value=cred), \
+             mock.patch.object(quota, "fetch", return_value={"ok": True}):
+            r = quota.read_quota(None)      # 不得抛 TypeError
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["kind"], "crash")
+
+    def test_bad_user_field_does_not_raise(self):
+        cred = {"record": {"accessToken": "tok", "accessTokenExpiresAt": 0,
+                           "user": "not-a-dict"}}
+        with mock.patch.object(quota, "chromium_key", return_value=b"k"), \
+             mock.patch.object(quota, "credentials_from_live", return_value=cred), \
+             mock.patch.object(quota, "fetch", return_value={"ok": True}):
+            r = quota.read_quota(None)      # 不得抛 AttributeError
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["kind"], "crash")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -266,9 +266,15 @@ def cmd_restore(name, auto_backup=True):
         plain = dpapi_unprotect(enc)
     except Exception as e:  # noqa: BLE001
         print(f"✗ 快照解密失败：{name}.snap（{type(e).__name__}: {e}）")
-        print("  本地登录态未做任何写入，原快照文件也未被修改。")
-        print("  处理：改用别的号恢复，或重新登录这个号后再存一份新快照。")
-        log_switch(f"restore {name} -> 失败：解密失败（{type(e).__name__}）")
+        print("  本地登录态未做任何写入，原快照文件也未被修改，当前账号仍是原号"
+              "（状态已知，不是未知）。")
+        print(f"  原快照：{snap}（只读，未被改动）")
+        print("  回退指引：")
+        print("    1) 先改用别的号切，不影响使用")
+        print(f"    2) 要救这个号：重新登录 {name} 后重跑 python snapshot.py save {name}")
+        print(f"    3) 确认这份快照没救了再删掉它，然后重登再 save 一份")
+        log_switch(f"restore {name} -> 失败：解密失败（{type(e).__name__}），"
+                   f"本地未写入，快照={snap}")
         return 5
 
     try:
@@ -278,9 +284,15 @@ def cmd_restore(name, auto_backup=True):
             raise ValueError("快照里没有任何文件")
     except Exception as e:  # noqa: BLE001
         print(f"✗ 快照解压失败：{name}.snap（{type(e).__name__}: {e}）")
-        print("  本地登录态未做任何写入，原快照文件也未被修改。")
-        print("  处理：该快照已损坏，重新登录这个号后 save 一份新的。")
-        log_switch(f"restore {name} -> 失败：解压失败（{type(e).__name__}）")
+        print("  本地登录态未做任何写入，原快照文件也未被修改，当前账号仍是原号"
+              "（状态已知，不是未知）。")
+        print(f"  原快照：{snap}（只读，未被改动）")
+        print("  回退指引：")
+        print("    1) 先改用别的号切，不影响使用")
+        print(f"    2) 该快照已损坏：重新登录 {name} 后重跑 python snapshot.py save {name}")
+        print(f"    3) 确认要重来就删掉它，然后重登再 save 一份")
+        log_switch(f"restore {name} -> 失败：解压失败（{type(e).__name__}），"
+                   f"本地未写入，快照={snap}")
         return 5
     finally:
         plain = None
@@ -426,17 +438,20 @@ def cmd_switch(name):
     if cur:
         print(f"  保存 {cur} 的最新登录态 ...")
         try:
-            rc = cmd_save(cur)
+            save_rc = cmd_save(cur)
+            why = f"rc={save_rc}"
         except Exception as e:  # noqa: BLE001
             # 目录只读、磁盘满这类会直接抛异常，同样按"回存失败"处理
-            print(f"✗ 保存 {cur} 时出错（{type(e).__name__}: {e}），已中止切换。")
-            rc = 6
-        if rc != 0:
-            print(f"✗ 保存 {cur} 失败（rc={rc}），已中止切换。")
+            save_rc = -1
+            why = f"{type(e).__name__}: {e}"
+        if save_rc != 0:
+            print(f"✗ 保存 {cur} 失败（{why}），已中止切换。")
             print(f"  当前仍是 {cur}：没有恢复 {name}、没有改 active、原快照未被覆盖。")
             print("  常见原因：文件被占用 / 快照目录不可写 / 磁盘满。")
             print("  处理完（关掉占用程序或检查权限）后重新切一次即可。")
-            log_switch(f"switch {name} -> 失败：回存当前号 {cur} 失败（rc={rc}），已中止")
+            # 退出码统一为 5（"回存失败"），why 里保留真实原因，避免日志与退出码对不上
+            log_switch(f"switch {name} -> 失败：回存当前号 {cur} 失败（{why}），"
+                       f"已中止，退出码 5")
             if not client_running():
                 print(f"  正在把 {cur} 的客户端重新拉起来 ...")
                 try:
@@ -449,7 +464,25 @@ def cmd_switch(name):
         if collect():
             keep = "_unknown-" + time.strftime("%Y%m%d-%H%M%S")
             print(f"  当前活跃账号未知，另存为 {keep}（不污染正式快照）")
-            cmd_save(keep)
+            try:
+                keep_rc = cmd_save(keep)
+                keep_why = f"rc={keep_rc}"
+            except Exception as e:  # noqa: BLE001
+                keep_rc = -1
+                keep_why = f"{type(e).__name__}: {e}"
+            if keep_rc != 0:
+                # 同一条风险链：这份没名字的本地状态存不下来，切过去就再也回不来了
+                print(f"✗ 当前活跃账号未知，且临时回存失败（{keep_why}），已中止切换。")
+                print(f"  没有恢复 {name}、没有改 active。未知账号的本地登录态仍完整保留在原处。")
+                print("  处理：先手动确认客户端能正常打开，再切一次；或先 save 一份快照。")
+                log_switch(f"switch {name} -> 失败：未知账号临时回存失败（{keep_why}），"
+                           f"已中止，退出码 5")
+                if not client_running():
+                    try:
+                        launch_client()
+                    except Exception as e:  # noqa: BLE001
+                        print(f"  自动启动失败，请手动打开 Today：{e}")
+                return 5
         else:
             print("  本地无登录态（登录页状态），跳过回存。")
 

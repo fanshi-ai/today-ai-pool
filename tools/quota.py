@@ -171,14 +171,21 @@ def read_quota(snapshot_name=None, use_live=True):
     if not token:
         return _fail("cred", "凭证里没有 accessToken，重新登录该号并重存快照")
 
-    exp = rec.get("accessTokenExpiresAt", 0) / 1000
     try:
         out = fetch(token)
     except Exception as e:  # noqa: BLE001
         return _fail("crash", f"读取额度异常（{type(e).__name__}: {e}）")
 
-    out["email"] = rec.get("user", {}).get("email", "")
-    out["expiresAt"] = time.strftime("%Y-%m-%d %H:%M", time.localtime(exp)) if exp else ""
+    # 收尾这段也要包：凭证记录本身畸形时（expiresAt 不是数字、user 不是 dict、
+    # 时间戳越界）同样会抛，不能让它们穿出 read_quota 打破"对外永不抛"的承诺。
+    try:
+        exp = rec.get("accessTokenExpiresAt", 0) / 1000
+        out["email"] = rec.get("user", {}).get("email", "")
+        out["expiresAt"] = (
+            time.strftime("%Y-%m-%d %H:%M", time.localtime(exp)) if exp else ""
+        )
+    except Exception as e:  # noqa: BLE001
+        return _fail("crash", f"凭证记录字段异常（{type(e).__name__}: {e}），建议重新登录该号并重存快照")
     return out
 
 
