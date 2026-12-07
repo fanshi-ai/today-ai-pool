@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
-"""生成 Today 多账号的启动入口（桌面 bat + 开始菜单快捷方式）。
+"""生成 Today 多账号的启动入口（脚本 bat + 桌面/开始菜单快捷方式）。
 
 设计：
   * 账号列表按 C:\\TodayProfiles\\snapshots\\*.snap 自动发现，加号只需再跑一次本脚本。
-  * 桌面保留 切到号N.bat（可双击、可给任何启动器调用）。
-  * 开始菜单生成 Today-切到号N.lnk / Today-面板.lnk，供 Flow Launcher 的 Program 插件索引。
+  * bat 放在 launchers\\ 下（不放桌面，避免桌面一堆齿轮图标）。
+  * 桌面和开始菜单各生成一份带图标的 .lnk，供双击 / Flow Launcher 索引。
   * 不碰 snapshot.py / panel.py / 凭证快照。
 """
 import os
@@ -33,18 +33,22 @@ DESKTOP = os.path.join(os.environ["USERPROFILE"], "Desktop")
 STARTMENU = os.path.join(os.environ["APPDATA"],
                          r"Microsoft\Windows\Start Menu\Programs")
 ICONS = os.path.join(os.path.dirname(HERE), "icons")
+BATDIR = os.path.join(os.path.dirname(HERE), "launchers")
 
 BAT_TPL = """@echo off
 setlocal
 title Today / {label}
 "{py}" "{tools}\\snapshot.py" switch {name}
 if errorlevel 1 goto fail
-timeout /t 1 >nul
+echo.
+echo 完成，窗口会自动关闭。
+timeout /t 2 >nul
 exit /b 0
 
 :fail
 echo.
 echo [X] 切换失败，请把上面的文字截图给 WorkBuddy。
+echo     日志：C:\\TodayProfiles\\logs\\switch.log
 pause >nul
 exit /b 1
 """
@@ -140,6 +144,7 @@ def make_lnk(lnk_path, target, args="", workdir="", icon=None, desc=""):
 
 def main():
     os.makedirs(STARTMENU, exist_ok=True)
+    os.makedirs(BATDIR, exist_ok=True)
     accounts = discover()
     if not accounts:
         print("✗ 没找到任何快照，先跑 snapshot.py save")
@@ -148,26 +153,28 @@ def main():
     print(f"发现 {len(accounts)} 个账号：{[a[1] for a in accounts]}\n")
 
     for i, (name, label) in enumerate(accounts, 1):
-        bat = write_bat(os.path.join(DESKTOP, f"切到{label}.bat"),
+        bat = write_bat(os.path.join(BATDIR, f"切到{label}.bat"),
                         BAT_TPL.format(py=PY, tools=HERE, name=name, label=label))
         icon = ensure_icon(name, i - 1)
-        lnk = make_lnk(
-            os.path.join(STARTMENU, f"Today-切到{label}.lnk"),
-            target=bat, workdir=DESKTOP, icon=icon,
-            desc=f"Today 切到{label}（{name}）")
-        print(f"  ✓ {os.path.basename(bat)}   →  {os.path.basename(lnk)}")
+        desc = f"Today 切到{label}（{name}）"
+        make_lnk(os.path.join(STARTMENU, f"Today-切到{label}.lnk"),
+                 target=bat, workdir=BATDIR, icon=icon, desc=desc)
+        make_lnk(os.path.join(DESKTOP, f"Today-切到{label}.lnk"),
+                 target=bat, workdir=BATDIR, icon=icon, desc=desc)
+        print(f"  ✓ {os.path.basename(bat)} → 桌面 + 开始菜单 Today-切到{label}.lnk")
 
-    panel_bat = write_bat(os.path.join(DESKTOP, "Today-面板.bat"),
+    panel_bat = write_bat(os.path.join(BATDIR, "Today-面板.bat"),
                           PANEL_BAT.format(pyw=PYW, tools=HERE))
-    panel_lnk = make_lnk(
-        os.path.join(STARTMENU, "Today-面板.lnk"),
-        target=panel_bat, workdir=DESKTOP,
-        icon=os.path.join(HERE, "..", "icons", "panel.ico")
-        if os.path.isfile(os.path.join(HERE, "..", "icons", "panel.ico")) else None,
-        desc="Today 多账号状态面板")
-    print(f"  ✓ {os.path.basename(panel_bat)}   →  {os.path.basename(panel_lnk)}")
+    panel_ico = os.path.join(ICONS, "panel.ico")
+    panel_ico = panel_ico if os.path.isfile(panel_ico) else None
+    for d in (STARTMENU, DESKTOP):
+        make_lnk(os.path.join(d, "Today-面板.lnk"),
+                 target=panel_bat, workdir=BATDIR, icon=panel_ico,
+                 desc="Today 多账号状态面板")
+    print(f"  ✓ {os.path.basename(panel_bat)} → 桌面 + 开始菜单 Today-面板.lnk")
 
-    print("\n开始菜单目录：" + STARTMENU)
+    print("\n开始菜单：" + STARTMENU)
+    print("脚本目录：" + BATDIR)
     return 0
 
 

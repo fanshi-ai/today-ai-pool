@@ -279,25 +279,46 @@ def cmd_restore(name, auto_backup=True):
     return 0
 
 
+def log_switch(msg):
+    """切号流水日志，便于事后排查（不含任何凭证内容）。"""
+    try:
+        d = os.path.join(os.path.dirname(STORE), "logs")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "switch.log"), "a", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S") + "  " + msg + "\n")
+    except Exception:
+        pass
+
+
 def cmd_switch(name):
     """一键切号：关进程 -> 存当前最新 -> 换目标 -> 启动。全流程不调用 signOut。"""
     snap = os.path.join(STORE, f"{name}.snap")
     if not os.path.isfile(snap):
         print(f"✗ 找不到快照: {snap}")
         print("  先运行 list 看看有哪些可用快照。")
+        log_switch(f"switch {name} -> 失败：无快照")
         return 3
 
     st = load_state()
     cur = st.get("active")
     if cur == name:
-        print(f"当前已经在 {name}，无需切换。")
+        # 已经在这个号上：不要"什么都不做"，否则双击后窗口一闪就没了，很像闪退。
+        if client_running():
+            print(f"当前已经在 {name}，客户端也在运行，无需切换。")
+            log_switch(f"switch {name} -> 跳过（已在该号且客户端在跑）")
+        else:
+            print(f"当前已经在 {name}，客户端没启动，正在启动 ...")
+            log_switch(f"switch {name} -> 跳过切换，仅启动客户端")
+            launch_client()
         return 0
 
+    log_switch(f"switch {name} (from {cur}) 开始")
     print(f"切换到 {name} ...")
     if client_running():
         print("  关闭客户端（只关进程，不退出登录）...")
         if not kill_client():
             print("✗ 客户端关不掉，请手动退出后重试。")
+            log_switch(f"switch {name} -> 失败：客户端杀不掉")
             return 4
         time.sleep(1)
 
@@ -326,6 +347,7 @@ def cmd_switch(name):
 
     rc = cmd_restore(name, auto_backup=False)
     if rc != 0:
+        log_switch(f"switch {name} -> 失败：恢复登录态 rc={rc}")
         return rc
 
     st["active"] = name
@@ -333,6 +355,7 @@ def cmd_switch(name):
     print("  启动客户端 ...")
     launch_client()
     print(f"✓ 已切换到 {name}")
+    log_switch(f"switch {name} -> 成功")
     return 0
 
 

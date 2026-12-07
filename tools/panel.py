@@ -5,6 +5,7 @@
   * 只做手动切换，不做自动轮换、不做自动监控。
   * 切换沿用 snapshot.py 的 switch 逻辑（先回存当前号，再写入目标号，全程不 signOut）。
   * 当前登录账号的额度自动从官方只读接口读取；其他账号显示最后一次读到的数值。
+  * 深色主题，与 Flow Launcher 观感一致。
 """
 import json
 import os
@@ -19,33 +20,81 @@ sys.path.insert(0, HERE)
 import snapshot as snap  # noqa: E402
 import quota as quota_reader  # noqa: E402
 
-ACCOUNTS = [("acc-01", "号1"), ("acc-02", "号2"), ("acc-03", "号3")]
+
+def _discover_accounts():
+    """按快照目录自动发现账号，新增 acc-04 后重启面板即可出现，无需改代码。"""
+    names = []
+    try:
+        for f in os.listdir(snap.STORE):
+            if not f.endswith(".snap"):
+                continue
+            stem = f[:-5]
+            if stem.startswith(("_auto", "_unknown")):
+                continue
+            names.append(stem)
+    except Exception:
+        pass
+    if not names:
+        return [("acc-01", "号1"), ("acc-02", "号2"), ("acc-03", "号3")]
+    names.sort()
+    out = []
+    for n in names:
+        tail = n.split("-")[-1]
+        label = "号" + str(int(tail)) if tail.isdigit() else n
+        out.append((n, label))
+    return out
+
+
+ACCOUNTS = _discover_accounts()
 DATA = os.path.join(snap.STORE, "accounts.json")
 
-BG = "#f4f5f7"
-CARD = "#ffffff"
-TEXT = "#1f2328"
-MUTED = "#6b7280"
-ACCENT = "#2563eb"
-OK = "#16a34a"
-WARN = "#d97706"
-DANGER = "#dc2626"
-LINE = "#e6e8eb"
+# 深色配色
+BG = "#16181d"
+CARD = "#21252d"
+CARD_LINE = "#2e333d"
+TEXT = "#e9ecf1"
+MUTED = "#8d97a6"
+DIM = "#5d6675"
+ACCENT = "#3b82f6"
+ACCENT_DARK = "#2563eb"
+OK = "#34d399"
+WARN = "#fbbf24"
+DANGER = "#f87171"
+TRACK = "#2b313b"
+
+FONT = "Microsoft YaHei UI"
 
 # 用量明细里各项的显示名（接口 key → 中文）
 COMPONENTS = {
-    "tasks": "高复杂度任务",
+    "tasks": "任务",
     "scheduled_tasks": "定时任务",
     "daily_brief": "每日简报",
     "memory_updates": "记忆更新",
-    "cloud_computer": "云电脑",
-    "chat": "日常对话",
+}
+
+# HAR 实测被锁的组件（0% 额度时仍可用普通聊天）
+COMPONENTS.update({
     "chat.task.input": "任务",
     "today.briefEditor": "简报编辑",
     "recording.start": "录音",
-}
+})
 
-FONT = "Microsoft YaHei UI"
+# 用量明细的中文名：接口返回的 key 和 title 都是英文，两种都兜一下
+COMPONENTS.update({
+    "complex_tasks": "任务",
+    "scheduled_tasks": "定时",
+    "daily_brief": "简报",
+    "memory_updates": "记忆",
+    "cloud_computer": "云电脑",
+})
+TITLE_CN = {
+    "Complex tasks": "任务",
+    "高复杂度任务": "任务",
+    "Scheduled Tasks": "定时",
+    "Daily Brief": "简报",
+    "Memory Updates": "记忆",
+    "Cloud Computer": "云电脑",
+}
 
 
 def load_data():
@@ -68,91 +117,130 @@ class Panel(tk.Tk):
         super().__init__()
         self.title("Today 多账号")
         self.configure(bg=BG)
-        self.geometry("760x430")
-        self.minsize(700, 400)
+        self.geometry("820x560")
+        self.minsize(760, 460)
         self.buttons = []
         self.busy = False
         self.fetching = False
         self.rows = {}
 
+        # 顶部标题栏
         head = tk.Frame(self, bg=BG)
-        head.pack(fill="x", padx=20, pady=(18, 6))
+        head.pack(fill="x", padx=22, pady=(18, 2))
         tk.Label(head, text="Today 多账号", bg=BG, fg=TEXT,
-                 font=(FONT, 15, "bold")).pack(side="left")
-        tk.Button(head, text="刷新", command=self.refresh, relief="flat", bg=BG,
-                  fg=ACCENT, activebackground=BG, font=(FONT, 9),
-                  cursor="hand2", bd=0).pack(side="right")
+                 font=(FONT, 16, "bold")).pack(side="left")
+        self.refresh_btn = tk.Button(
+            head, text="刷新", command=self.refresh, relief="flat", bd=0,
+            bg=CARD, fg=TEXT, activebackground=CARD_LINE, activeforeground=TEXT,
+            font=(FONT, 9), cursor="hand2", padx=12, pady=3)
+        self.refresh_btn.pack(side="right")
 
         self.sub = tk.Label(self, bg=BG, fg=MUTED, font=(FONT, 9), anchor="w")
-        self.sub.pack(fill="x", padx=21, pady=(0, 12))
+        self.sub.pack(fill="x", padx=23, pady=(6, 14))
 
+        # 卡片区
         self.body = tk.Frame(self, bg=BG)
-        self.body.pack(fill="both", expand=True, padx=16)
+        self.body.pack(fill="both", expand=True, padx=18)
 
-        self.status = tk.Label(self, text="", bg=BG, fg=MUTED, font=(FONT, 9),
-                               anchor="w")
-        self.status.pack(fill="x", padx=20, pady=(6, 12))
+        # 底部状态栏
+        bar = tk.Frame(self, bg=BG)
+        bar.pack(fill="x", padx=22, pady=(8, 12))
+        self.status = tk.Label(bar, text="", bg=BG, fg=MUTED,
+                               font=(FONT, 9), anchor="w")
+        self.status.pack(side="left", fill="x", expand=True)
 
         self.build()
         self.refresh()
+        self.update_idletasks()
+        self.geometry(f"880x{self.winfo_reqheight()}")
 
     # ---------- UI ----------
     def build(self):
         for w in self.body.winfo_children():
             w.destroy()
         self.rows = {}
-        self.buttons = []
-        for key, label in ACCOUNTS:
-            card = tk.Frame(self.body, bg=CARD, highlightbackground=LINE,
-                            highlightthickness=1)
-            card.pack(fill="x", pady=5)
+        self.buttons = [self.refresh_btn]
 
-            dot = tk.Label(card, text="●", bg=CARD, fg=MUTED, font=(FONT, 13))
-            dot.grid(row=0, column=0, rowspan=2, padx=(14, 8), pady=12)
+        for key, label in ACCOUNTS:
+            card = tk.Frame(self.body, bg=CARD, highlightbackground=CARD_LINE,
+                            highlightthickness=1)
+            card.pack(fill="x", pady=6)
+            card.columnconfigure(2, weight=1)
+
+            # 左：状态点 + 名字 + 状态
+            dot = tk.Label(card, text="●", bg=CARD, fg=DIM, font=(FONT, 14))
+            dot.grid(row=0, column=0, rowspan=2, padx=(18, 12), pady=(16, 16))
 
             name = tk.Label(card, text=label, bg=CARD, fg=TEXT,
-                            font=(FONT, 11, "bold"), anchor="w")
-            name.grid(row=0, column=1, sticky="w", pady=(12, 0))
+                            font=(FONT, 11, "bold"), anchor="w", width=6)
+            name.grid(row=0, column=1, sticky="w", pady=(16, 0))
 
-            state = tk.Label(card, text="", bg=CARD, fg=MUTED, font=(FONT, 8),
-                             anchor="w")
-            state.grid(row=1, column=1, sticky="w", pady=(0, 12))
+            state = tk.Label(card, text="", bg=CARD, fg=MUTED,
+                             font=(FONT, 8), anchor="w", width=6)
+            state.grid(row=1, column=1, sticky="w", pady=(2, 16))
 
+            # 中：额度 + 进度条 + 元信息
             mid = tk.Frame(card, bg=CARD)
-            mid.grid(row=0, column=2, rowspan=2, sticky="w", padx=(10, 0))
+            mid.grid(row=0, column=2, rowspan=2, sticky="we", padx=(6, 12), pady=14)
 
-            quota = tk.Label(mid, text="", bg=CARD, fg=TEXT,
-                             font=(FONT, 9, "bold"), anchor="w")
-            quota.pack(anchor="w")
+            top = tk.Frame(mid, bg=CARD)
+            top.pack(fill="x", anchor="w")
+            quota = tk.Label(top, text="", bg=CARD, fg=TEXT,
+                             font=(FONT, 13, "bold"))
+            quota.pack(side="left")
+            unit = tk.Label(top, text="", bg=CARD, fg=MUTED, font=(FONT, 8))
+            unit.pack(side="left", padx=(4, 0))
 
-            meta = tk.Label(mid, text="", bg=CARD, fg=MUTED, font=(FONT, 8),
+            bar_cv = tk.Canvas(mid, width=200, height=5, bg=CARD,
+                               highlightthickness=0, bd=0)
+            bar_cv.pack(anchor="w", pady=(7, 6))
+
+            meta = tk.Label(mid, text="", bg=CARD, fg=DIM, font=(FONT, 8),
                             anchor="w", justify="left")
             meta.pack(anchor="w")
 
-            locked = tk.Label(card, text="", bg=CARD, fg=WARN, font=(FONT, 8),
-                              anchor="w", justify="left")
-            locked.grid(row=0, column=3, rowspan=2, sticky="w", padx=(18, 0))
+            locked = tk.Label(mid, text="", bg=CARD, fg=WARN, font=(FONT, 8),
+                              anchor="w", justify="left", wraplength=420)
+            locked.pack(anchor="w", pady=(4, 0))
 
-            card.columnconfigure(2, weight=1)
+            # 右：操作区（固定宽高，两个按钮等宽，不和卡片边缘打架）
+            act = tk.Frame(card, bg=CARD, width=104, height=68)
+            act.grid(row=0, column=3, rowspan=2, sticky="e", padx=(0, 18), pady=12)
+            act.pack_propagate(False)
+            card.columnconfigure(3, minsize=112)
 
-            btn = tk.Button(card, text="切到这个号", relief="flat", bd=0,
-                            bg=ACCENT, fg="white", activebackground="#1d4ed8",
+            btn = tk.Button(act, text="切到这个号", relief="flat", bd=0,
+                            bg=ACCENT, fg="white", activebackground=ACCENT_DARK,
                             activeforeground="white", font=(FONT, 9),
-                            cursor="hand2", padx=14, pady=5,
+                            cursor="hand2", padx=8, pady=6,
                             command=lambda k=key: self.do_switch(k))
-            btn.grid(row=0, column=4, rowspan=2, padx=(16, 14), pady=12)
-            self.buttons.append(btn)
+            btn.pack(fill="x")
 
-            edit = tk.Button(card, text="记额度", relief="flat", bd=0, bg=CARD,
-                             fg=MUTED, activebackground=CARD, font=(FONT, 8),
-                             cursor="hand2",
+            edit = tk.Button(act, text="手动填额度", relief="flat", bd=0, bg=CARD,
+                             fg=MUTED, activebackground=CARD, activeforeground=TEXT,
+                             font=(FONT, 8), cursor="hand2",
                              command=lambda k=key: self.edit_quota(k))
-            edit.grid(row=1, column=4, sticky="e", padx=(0, 16), pady=(0, 8))
-            self.buttons.append(edit)
+            edit.pack(fill="x", pady=(4, 0), padx=1)
 
+            self.buttons += [btn, edit]
             self.rows[key] = {"card": card, "dot": dot, "state": state,
-                              "quota": quota, "meta": meta, "locked": locked,
-                              "btn": btn, "name": name}
+                              "quota": quota, "unit": unit, "meta": meta,
+                              "locked": locked, "btn": btn, "name": name,
+                              "bar": bar_cv}
+
+    def _draw_bar(self, cv, pct):
+        """用两段矩形画进度条，比 ttk.Progressbar 更贴合深色。"""
+        cv.delete("all")
+        w = int(cv.cget("width"))
+        cv.create_rectangle(0, 0, w, 5, fill=TRACK, width=0)
+        if pct is None:
+            return
+        pct = max(0, min(100, pct))
+        if pct <= 0:
+            return
+        color = DANGER if pct <= 0 else (WARN if pct < 30 else ACCENT)
+        cv.create_rectangle(0, 0, max(3, int(w * pct / 100)), 5,
+                            fill=color, width=0)
 
     def refresh(self):
         data = load_data()
@@ -160,9 +248,9 @@ class Panel(tk.Tk):
         running = snap.client_running()
 
         self.sub.config(
-            text="客户端：" + ("运行中" if running else "已退出")
-            + "    当前账号：" + (dict(ACCOUNTS).get(active, "未识别"))
-            + "    快照目录：" + snap.STORE)
+            text="客户端 " + ("运行中" if running else "已退出")
+            + "    ·    当前 " + dict(ACCOUNTS).get(active, "未识别")
+            + "    ·    快照 " + str(len(ACCOUNTS)) + " 个")
 
         for key, label in ACCOUNTS:
             r = self.rows[key]
@@ -172,24 +260,32 @@ class Panel(tk.Tk):
 
             if is_active:
                 r["dot"].config(fg=OK)
-                r["state"].config(text="当前使用" + ("（客户端运行中）" if running else "（客户端未启动）"),
+                r["state"].config(text="当前" + ("在线" if running else "未启动"),
                                   fg=OK)
-                r["btn"].config(text="当前", state="disabled", bg="#c7cdd6")
+                r["btn"].config(text="当前", state="disabled",
+                                bg=CARD_LINE, fg=MUTED,
+                                disabledforeground=MUTED)
             elif has_snap:
-                r["dot"].config(fg="#9aa4b2")
-                r["state"].config(text="已有快照，可切换", fg=MUTED)
-                r["btn"].config(text="切到这个号", state="normal", bg=ACCENT)
+                r["dot"].config(fg=DIM)
+                r["state"].config(text="可切换", fg=MUTED)
+                r["btn"].config(text="切到这个号", state="normal",
+                                bg=ACCENT, fg="white")
             else:
-                r["dot"].config(fg="#cbd2da")
-                r["state"].config(text="尚未采集快照", fg=MUTED)
-                r["btn"].config(text="未采集", state="disabled", bg="#c7cdd6")
+                r["dot"].config(fg=TRACK)
+                r["state"].config(text="无快照", fg=DIM)
+                r["btn"].config(text="未采集", state="disabled",
+                                bg=CARD_LINE, fg=MUTED,
+                                disabledforeground=MUTED)
 
             q = info.get("quota")
             if q is None:
-                r["quota"].config(text="额度 未知", fg=MUTED)
+                r["quota"].config(text="—", fg=DIM)
+                r["unit"].config(text="额度未知")
             else:
                 color = DANGER if q <= 0 else (WARN if q < 30 else TEXT)
-                r["quota"].config(text=f"额度 {q}%", fg=color)
+                r["quota"].config(text=f"{q}%", fg=color)
+                r["unit"].config(text="剩余额度")
+            self._draw_bar(r["bar"], q)
 
             parts = []
             if info.get("plan"):
@@ -197,24 +293,26 @@ class Panel(tk.Tk):
             if info.get("resetAt"):
                 parts.append("重置 " + info["resetAt"])
             det = info.get("detail") or []
-            nz = [f"{t} {p}%" for t, p in det if (p or 0) > 0]
+            nz = sorted([(TITLE_CN.get(t, COMPONENTS.get(t, t)), p)
+                         for t, p in det if (p or 0) > 0],
+                        key=lambda x: (x[1] or 0), reverse=True)[:2]
             if nz:
-                parts.append("用量 " + " / ".join(nz))
+                parts.append("用量 " + " · ".join(f"{t} {p}%" for t, p in nz))
             if info.get("note"):
                 parts.append(info["note"])
-            r["meta"].config(text="   ".join(parts) if parts else "点「记额度」补充")
+            line = "    ".join(parts) if parts else "点「手动填额度」补充"
+            if len(line) > 62:
+                line = line[:61] + "…"
+            r["meta"].config(text=line)
 
             lk = info.get("locked") or []
             if lk:
                 names = [COMPONENTS.get(x, x) for x in lk]
-                r["locked"].config(text="被锁：" + " / ".join(names), fg=WARN)
+                r["locked"].config(text="被锁 " + " / ".join(names), fg=WARN)
             elif q == 0:
-                r["locked"].config(text="被锁：任务 / 简报编辑 / 录音\n（普通聊天仍可用）", fg=WARN)
+                r["locked"].config(text="被锁 任务 · 简报 · 录音（聊天仍可用）", fg=WARN)
             else:
                 r["locked"].config(text="", fg=WARN)
-
-            for w in (r["card"], r["name"], r["quota"], r["meta"]):
-                w.configure(bg=CARD)
 
         self.maybe_fetch_quota()
 
@@ -252,7 +350,10 @@ class Panel(tk.Tk):
             if (it.get("usedPercent") or 0) >= 100
         ]
         info["detail"] = [
-            [it.get("title") or it.get("key"), it.get("usedPercent")]
+            [COMPONENTS.get(it.get("key"))
+             or TITLE_CN.get(it.get("title"))
+             or it.get("title") or it.get("key"),
+             it.get("usedPercent")]
             for it in r.get("items", [])
         ]
         info["quotaFetchedAt"] = time.time()
@@ -269,7 +370,10 @@ class Panel(tk.Tk):
     def set_busy(self, busy):
         self.busy = busy
         for b in self.buttons:
-            b.configure(state="disabled" if busy else "normal")
+            try:
+                b.configure(state="disabled" if busy else "normal")
+            except tk.TclError:
+                pass
 
     def do_switch(self, key):
         if self.busy:
@@ -334,9 +438,36 @@ class Panel(tk.Tk):
         self.say(f"{label} 额度已记录为 {val}%。", OK)
 
 
+def _enable_dpi_awareness():
+    """声明 DPI 感知，否则在 125%/150% 缩放下整个界面会被系统拉伸成糊的。"""
+    try:
+        import ctypes
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)  # 系统级
+        except Exception:
+            ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+
+def _log_exception(exc_type, exc, tb):
+    """pythonw 没有控制台，异常必须落盘，否则表现就是"窗口一闪就没了"。"""
+    import traceback
+    try:
+        d = os.path.join(os.path.dirname(snap.STORE), "logs")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "panel-error.log"), "a", encoding="utf-8") as f:
+            f.write("\n===== " + time.strftime("%Y-%m-%d %H:%M:%S") + " =====\n")
+            traceback.print_exception(exc_type, exc, tb, file=f)
+    except Exception:
+        pass
+
+
+sys.excepthook = _log_exception
+
 if __name__ == "__main__":
     # 无窗口模式：pythonw panel.py --switch acc-01
-    # 给外部启动器（DawnLauncher 等）调用，不弹控制台、不显示面板
+    # 给外部启动器（Flow Launcher 等）调用，不弹控制台、不显示面板
     if len(sys.argv) >= 3 and sys.argv[1] == "--switch":
         target = sys.argv[2]
         try:
@@ -355,4 +486,5 @@ if __name__ == "__main__":
             root.destroy()
         sys.exit(0 if rc == 0 else rc)
 
+    _enable_dpi_awareness()
     Panel().mainloop()
